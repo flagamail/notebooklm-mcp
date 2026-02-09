@@ -43,7 +43,8 @@ const PROFILES: Record<ProfileName, string[]> = {
     "list_sessions",
     "add_notebook",
     "update_notebook",
-    "search_notebooks"
+    "search_notebooks",
+    "replace_bundle_source"
   ],
   full: ["*"] // All tools
 };

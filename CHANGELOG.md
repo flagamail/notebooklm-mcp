@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Single Bundle Source Sync** via new `replace_bundle_source` tool
+  - Replaces one canonical NotebookLM source from a local file (`bundle_path`)
+  - Optional removal of existing matching sources before upload (`remove_existing`, default `true`)
+  - Works with library notebooks (`notebook_id`), direct URLs (`notebook_url`), or active notebook fallback
+  - Supports browser visibility overrides (`show_browser`, `browser_options`) for debugging UI automation
+
+### Changed
+- **Tool profiles**
+  - `standard` profile now includes `replace_bundle_source` (11 tools total)
+  - `full` profile now exposes 17 tools total
+
 ## [1.2.0] - 2025-11-21
 
 ### Added

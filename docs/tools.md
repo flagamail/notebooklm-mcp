@@ -24,6 +24,7 @@
 - `remove_notebook` – Removes entries from the library (not the original NotebookLM notebook).
 - `search_notebooks` – Simple query across name/description/topics/tags.
 - `get_library_stats` – Aggregate statistics (total notebooks, usage counts, etc.).
+- `replace_bundle_source` – Replaces one canonical notebook source from a local bundle file (`bundle_path`) for doc sync workflows.
 
 ### Resources
 - `notebooklm://library`

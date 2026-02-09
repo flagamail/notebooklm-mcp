@@ -229,6 +229,26 @@ class NotebookLMMCPServer {
             result = await this.toolHandlers.handleGetLibraryStats();
             break;
 
+          case "replace_bundle_source":
+            result = await this.toolHandlers.handleReplaceBundleSource(
+              args as {
+                bundle_path: string;
+                source_name?: string;
+                remove_existing?: boolean;
+                session_id?: string;
+                notebook_id?: string;
+                notebook_url?: string;
+                show_browser?: boolean;
+                browser_options?: {
+                  show?: boolean;
+                  headless?: boolean;
+                  timeout_ms?: number;
+                };
+              },
+              sendProgress
+            );
+            break;
+
           case "list_sessions":
             result = await this.toolHandlers.handleListSessions();
             break;
