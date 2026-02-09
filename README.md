@@ -238,8 +238,8 @@ Reduce token usage by loading only the tools you need. Each tool consumes contex
 | Profile | Tools | Use Case |
 |---------|-------|----------|
 | **minimal** | 5 | Query-only: `ask_question`, `get_health`, `list_notebooks`, `select_notebook`, `get_notebook` |
-| **standard** | 10 | + Library management: `setup_auth`, `list_sessions`, `add_notebook`, `update_notebook`, `search_notebooks` |
-| **full** | 16 | All tools including `cleanup_data`, `re_auth`, `remove_notebook`, `reset_session`, `close_session`, `get_library_stats` |
+| **standard** | 11 | + Library management and bundle sync: `setup_auth`, `list_sessions`, `add_notebook`, `update_notebook`, `search_notebooks`, `replace_bundle_source` |
+| **full** | 17 | All tools including `cleanup_data`, `re_auth`, `remove_notebook`, `reset_session`, `close_session`, `get_library_stats` |
 
 ### Configure via CLI
 

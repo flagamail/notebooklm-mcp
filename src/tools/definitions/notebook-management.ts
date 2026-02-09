@@ -248,4 +248,72 @@ User: "Yes" → call remove_notebook`,
       properties: {},
     },
   },
+  {
+    name: "replace_bundle_source",
+    description:
+      "Replace a single NotebookLM source bundle with a local file. " +
+      "This keeps one canonical bundle source in sync with your project docs/plans by " +
+      "removing existing matching bundle sources and uploading the new file.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bundle_path: {
+          type: "string",
+          description:
+            "Local file path to upload as the canonical bundle source (for example: /repo/docs/notebook-bundle.md).",
+        },
+        source_name: {
+          type: "string",
+          description:
+            "Logical source name to replace. Defaults to the uploaded file name (basename of bundle_path).",
+        },
+        remove_existing: {
+          type: "boolean",
+          description:
+            "Remove currently matching bundle source(s) before upload. Default: true.",
+          default: true,
+        },
+        session_id: {
+          type: "string",
+          description:
+            "Optional existing session to reuse for faster repeated sync operations.",
+        },
+        notebook_id: {
+          type: "string",
+          description:
+            "Optional notebook ID from your library. If omitted, uses active notebook or notebook_url.",
+        },
+        notebook_url: {
+          type: "string",
+          description:
+            "Optional direct NotebookLM URL. Overrides notebook_id when both are provided.",
+        },
+        show_browser: {
+          type: "boolean",
+          description:
+            "Show browser window during source replacement (recommended for first setup/debugging).",
+        },
+        browser_options: {
+          type: "object",
+          description:
+            "Optional browser settings. Control visibility and timeout behavior.",
+          properties: {
+            show: {
+              type: "boolean",
+              description: "Show browser window",
+            },
+            headless: {
+              type: "boolean",
+              description: "Run browser in headless mode",
+            },
+            timeout_ms: {
+              type: "number",
+              description: "Browser operation timeout in milliseconds",
+            },
+          },
+        },
+      },
+      required: ["bundle_path"],
+    },
+  },
 ];

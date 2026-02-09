@@ -17,6 +17,8 @@ import type {
 } from "../types.js";
 import { RateLimitError } from "../errors.js";
 import { CleanupManager } from "../utils/cleanup-manager.js";
+import fs from "fs/promises";
+import path from "path";
 
 const FOLLOW_UP_REMINDER =
   "\n\nEXTREMELY IMPORTANT: Is that ALL you need to know? You can always ask another question using the same session ID! Think about it carefully: before you reply to the user, review their original request and this answer. If anything is still unclear or missing, ask me another question first.";
@@ -169,6 +171,176 @@ export class ToolHandlers {
       }
 
       log.error(`❌ [TOOL] ask_question failed: ${errorMessage}`);
+      return {
+        success: false,
+        error: errorMessage,
+      };
+    }
+  }
+
+  /**
+   * Handle replace_bundle_source tool
+   */
+  async handleReplaceBundleSource(
+    args: {
+      bundle_path: string;
+      source_name?: string;
+      remove_existing?: boolean;
+      session_id?: string;
+      notebook_id?: string;
+      notebook_url?: string;
+      show_browser?: boolean;
+      browser_options?: BrowserOptions;
+    },
+    sendProgress?: ProgressCallback
+  ): Promise<
+    ToolResult<{
+      status: string;
+      session_id: string;
+      notebook_url: string;
+      bundle_path: string;
+      source_name: string;
+      removed_sources: number;
+      source_detected: boolean;
+      remove_existing: boolean;
+    }>
+  > {
+    const {
+      bundle_path,
+      source_name,
+      remove_existing = true,
+      session_id,
+      notebook_id,
+      notebook_url,
+      show_browser,
+      browser_options,
+    } = args;
+
+    log.info(`🔧 [TOOL] replace_bundle_source called`);
+    log.info(`  Bundle path: ${bundle_path}`);
+    if (source_name) {
+      log.info(`  Source name: ${source_name}`);
+    }
+    if (session_id) {
+      log.info(`  Session ID: ${session_id}`);
+    }
+    if (notebook_id) {
+      log.info(`  Notebook ID: ${notebook_id}`);
+    }
+    if (notebook_url) {
+      log.info(`  Notebook URL: ${notebook_url}`);
+    }
+
+    const resolvedBundlePath = path.resolve(bundle_path);
+    const normalizedSourceName = (source_name || path.basename(resolvedBundlePath)).trim();
+
+    if (!normalizedSourceName) {
+      return {
+        success: false,
+        error: "source_name resolved to an empty value",
+      };
+    }
+
+    try {
+      const stats = await fs.stat(resolvedBundlePath);
+      if (!stats.isFile()) {
+        return {
+          success: false,
+          error: `bundle_path is not a file: ${resolvedBundlePath}`,
+        };
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        success: false,
+        error: `bundle file not accessible: ${resolvedBundlePath} (${message})`,
+      };
+    }
+
+    try {
+      // Resolve notebook URL
+      let resolvedNotebookUrl = notebook_url;
+
+      if (!resolvedNotebookUrl && notebook_id) {
+        const notebook = this.library.getNotebook(notebook_id);
+        if (!notebook) {
+          throw new Error(`Notebook not found in library: ${notebook_id}`);
+        }
+        resolvedNotebookUrl = notebook.url;
+      } else if (!resolvedNotebookUrl) {
+        const active = this.library.getActiveNotebook();
+        if (active) {
+          resolvedNotebookUrl = active.url;
+        }
+      }
+
+      if (!resolvedNotebookUrl) {
+        throw new Error(
+          "No target notebook resolved. Provide notebook_url or notebook_id, or set an active notebook."
+        );
+      }
+
+      await sendProgress?.("Preparing bundle source sync...", 1, 6);
+
+      // Apply browser options temporarily
+      const originalConfig = { ...CONFIG };
+      const effectiveConfig = applyBrowserOptions(browser_options, show_browser);
+      Object.assign(CONFIG, effectiveConfig);
+
+      // show_browser takes precedence over browser_options.headless
+      let overrideHeadless: boolean | undefined = undefined;
+      if (show_browser !== undefined) {
+        overrideHeadless = show_browser;
+      } else if (browser_options?.show !== undefined) {
+        overrideHeadless = browser_options.show;
+      } else if (browser_options?.headless !== undefined) {
+        overrideHeadless = !browser_options.headless;
+      }
+
+      try {
+        const session = await this.sessionManager.getOrCreateSession(
+          session_id,
+          resolvedNotebookUrl,
+          overrideHeadless
+        );
+
+        await sendProgress?.("Replacing bundle source in NotebookLM...", 2, 6);
+
+        const syncResult = await session.replaceBundleSource(
+          resolvedBundlePath,
+          {
+            sourceName: normalizedSourceName,
+            removeExisting: remove_existing,
+          },
+          sendProgress
+        );
+
+        await sendProgress?.("Bundle source sync completed.", 6, 6);
+
+        log.success(
+          `✅ [TOOL] replace_bundle_source completed (removed=${syncResult.removedSources})`
+        );
+
+        return {
+          success: true,
+          data: {
+            status: "success",
+            session_id: session.sessionId,
+            notebook_url: session.notebookUrl,
+            bundle_path: resolvedBundlePath,
+            source_name: normalizedSourceName,
+            removed_sources: syncResult.removedSources,
+            source_detected: syncResult.sourceDetected,
+            remove_existing: remove_existing,
+          },
+        };
+      } finally {
+        // Restore original CONFIG
+        Object.assign(CONFIG, originalConfig);
+      }
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      log.error(`❌ [TOOL] replace_bundle_source failed: ${errorMessage}`);
       return {
         success: false,
         error: errorMessage,

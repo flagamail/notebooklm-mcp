@@ -13,7 +13,7 @@
  * Based on the Python implementation from browser_session.py
  */
 
-import type { BrowserContext, Page } from "patchright";
+import type { BrowserContext, Locator, Page } from "patchright";
 import { SharedContextManager } from "./shared-context-manager.js";
 import { AuthManager } from "../auth/auth-manager.js";
 import { humanType, randomDelay } from "../utils/stealth-utils.js";
@@ -25,6 +25,16 @@ import { CONFIG } from "../config.js";
 import { log } from "../utils/logger.js";
 import type { SessionInfo, ProgressCallback } from "../types.js";
 import { RateLimitError } from "../errors.js";
+
+interface ReplaceBundleSourceOptions {
+  sourceName: string;
+  removeExisting: boolean;
+}
+
+interface ReplaceBundleSourceResult {
+  removedSources: number;
+  sourceDetected: boolean;
+}
 
 export class BrowserSession {
   public readonly sessionId: string;
@@ -458,6 +468,517 @@ export class BrowserSession {
       log.error(`❌ [${this.sessionId}] Failed to ask question: ${msg}`);
       throw error;
     }
+  }
+
+  /**
+   * Replace a single bundle source in the current notebook.
+   * Removes matching sources first (optional), then uploads the provided local file.
+   */
+  async replaceBundleSource(
+    bundlePath: string,
+    options: ReplaceBundleSourceOptions,
+    sendProgress?: ProgressCallback
+  ): Promise<ReplaceBundleSourceResult> {
+    const runOnce = async (): Promise<ReplaceBundleSourceResult> => {
+      if (!this.initialized || !this.page || this.isPageClosedSafe()) {
+        log.warning(`  ℹ️  Session not initialized or page missing → re-initializing...`);
+        await this.init();
+      }
+
+      const page = this.page!;
+      const targetSourceName = options.sourceName.trim();
+      let removedSources = 0;
+
+      log.info(`🔄 [${this.sessionId}] Replacing bundle source "${targetSourceName}"`);
+
+      await sendProgress?.("Verifying authentication...", 3, 10);
+      const isAuth = await this.authManager.validateCookiesExpiry(this.context);
+      if (!isAuth) {
+        log.warning(`  🔑 Session expired, re-authenticating...`);
+        await sendProgress?.("Re-authenticating session...", 3, 10);
+        const reAuthSuccess = await this.ensureAuthenticated();
+        if (!reAuthSuccess) {
+          throw new Error("Failed to re-authenticate session");
+        }
+      }
+
+      await sendProgress?.("Opening notebook for source management...", 4, 10);
+      await page.goto(this.notebookUrl, {
+        waitUntil: "domcontentloaded",
+        timeout: CONFIG.browserTimeout,
+      });
+      await randomDelay(1000, 1800);
+      await this.waitForNotebookLMReady();
+
+      if (options.removeExisting) {
+        await sendProgress?.("Removing existing bundle source if present...", 5, 10);
+        removedSources = await this.removeMatchingSourcesByName(targetSourceName);
+      }
+
+      await sendProgress?.("Opening source upload flow...", 6, 10);
+      const uploadTriggered = await this.triggerSourceUpload(bundlePath);
+      if (!uploadTriggered) {
+        throw new Error(
+          "Could not trigger NotebookLM upload flow. " +
+          "Run with show_browser=true once and verify the Add Source UI is visible."
+        );
+      }
+
+      await sendProgress?.("Waiting for source to appear in notebook...", 8, 10);
+      const sourceDetected = await this.waitForSourceByName(targetSourceName, 45000);
+      if (!sourceDetected) {
+        log.warning(
+          `⚠️  Source upload triggered, but "${targetSourceName}" was not detected in UI within timeout`
+        );
+      }
+
+      this.updateActivity();
+      log.success(
+        `✅ [${this.sessionId}] Bundle source replacement complete (removed=${removedSources}, detected=${sourceDetected})`
+      );
+
+      return {
+        removedSources,
+        sourceDetected,
+      };
+    };
+
+    try {
+      return await runOnce();
+    } catch (error: any) {
+      const msg = String(error?.message || error);
+      if (/has been closed|Target .* closed|Browser has been closed|Context .* closed/i.test(msg)) {
+        log.warning(`  ♻️  Detected closed page/context during source replacement. Recovering and retrying...`);
+        this.initialized = false;
+        if (this.page) {
+          try {
+            await this.page.close();
+          } catch {
+            // ignore close errors during recovery
+          }
+        }
+        this.page = null;
+        await this.init();
+        return await runOnce();
+      }
+      throw error;
+    }
+  }
+
+  private async removeMatchingSourcesByName(sourceName: string): Promise<number> {
+    let removed = 0;
+    const maxRemovals = 20;
+
+    for (let i = 0; i < maxRemovals; i++) {
+      const didRemove = await this.removeSingleSourceByName(sourceName);
+      if (!didRemove) {
+        break;
+      }
+      removed++;
+      await randomDelay(300, 700);
+    }
+
+    if (removed > 0) {
+      log.info(`  🧹 Removed ${removed} existing source(s) matching "${sourceName}"`);
+    } else {
+      log.info(`  ℹ️  No existing source matched "${sourceName}"`);
+    }
+
+    return removed;
+  }
+
+  private async removeSingleSourceByName(sourceName: string): Promise<boolean> {
+    if (!this.page) {
+      return false;
+    }
+
+    const page = this.page;
+    const sourceRegex = new RegExp(this.escapeRegExp(sourceName), "i");
+    const panelSelectors = [
+      "[data-testid*='source' i]",
+      "[aria-label*='source' i]",
+      "aside",
+      "body",
+    ];
+
+    for (const panelSelector of panelSelectors) {
+      const panel = page.locator(panelSelector).first();
+      const panelVisible =
+        panelSelector === "body" || (await panel.isVisible().catch(() => false));
+      if (!panelVisible) {
+        continue;
+      }
+
+      const labels = panel.getByText(sourceRegex);
+      const labelCount = Math.min(await labels.count(), 10);
+
+      for (let index = 0; index < labelCount; index++) {
+        const anchor = labels.nth(index);
+        const anchorVisible = await anchor.isVisible().catch(() => false);
+        if (!anchorVisible) {
+          continue;
+        }
+
+        const removed = await this.tryRemoveSourceFromAnchor(anchor);
+        if (removed) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  private async tryRemoveSourceFromAnchor(anchor: Locator): Promise<boolean> {
+    if (!this.page) {
+      return false;
+    }
+
+    const rowCandidates = [
+      "xpath=ancestor::*[@role='listitem'][1]",
+      "xpath=ancestor::li[1]",
+      "xpath=ancestor::article[1]",
+      "xpath=ancestor::*[contains(@class,'source')][1]",
+      "xpath=ancestor::div[1]",
+    ];
+
+    for (const rowSelector of rowCandidates) {
+      const row = anchor.locator(rowSelector).first();
+      const rowVisible = await row.isVisible().catch(() => false);
+      if (!rowVisible) {
+        continue;
+      }
+
+      const menuSelectors = [
+        "button[aria-label*='more' i]",
+        "button[aria-label*='option' i]",
+        "button[aria-label*='action' i]",
+        "button[aria-label*='source' i]",
+        "[role='button'][aria-haspopup='menu']",
+        "[data-testid*='menu' i]",
+        "[data-testid*='more' i]",
+      ];
+
+      let menuOpened = false;
+      for (const selector of menuSelectors) {
+        const button = row.locator(selector).first();
+        if (await this.clickLocatorIfVisible(button, 1200)) {
+          menuOpened = true;
+          break;
+        }
+      }
+
+      if (!menuOpened) {
+        const roleButtons = [
+          /more/i,
+          /options/i,
+          /actions/i,
+          /menu/i,
+          /mehr/i,
+          /optionen/i,
+          /aktionen/i,
+        ];
+        for (const namePattern of roleButtons) {
+          const button = row.getByRole("button", { name: namePattern }).first();
+          if (await this.clickLocatorIfVisible(button, 1200)) {
+            menuOpened = true;
+            break;
+          }
+        }
+      }
+
+      if (!menuOpened) {
+        continue;
+      }
+
+      const removeClicked = await this.clickRemoveFromOpenMenu();
+      if (!removeClicked) {
+        continue;
+      }
+
+      await randomDelay(250, 500);
+      await this.clickConfirmRemovalIfPresent();
+      await randomDelay(300, 600);
+
+      return true;
+    }
+
+    return false;
+  }
+
+  private async clickRemoveFromOpenMenu(): Promise<boolean> {
+    if (!this.page) {
+      return false;
+    }
+
+    const page = this.page;
+    const removePatterns = [
+      /remove source/i,
+      /delete source/i,
+      /remove/i,
+      /delete/i,
+      /entfernen/i,
+      /löschen/i,
+    ];
+
+    for (const pattern of removePatterns) {
+      const menuItem = page.getByRole("menuitem", { name: pattern }).first();
+      if (await this.clickLocatorIfVisible(menuItem, 1800)) {
+        return true;
+      }
+    }
+
+    for (const pattern of removePatterns) {
+      const button = page.getByRole("button", { name: pattern }).first();
+      if (await this.clickLocatorIfVisible(button, 1800)) {
+        return true;
+      }
+    }
+
+    const removeSelectors = [
+      "[role='menuitem']:has-text('Remove source')",
+      "[role='menuitem']:has-text('Delete source')",
+      "[role='menuitem']:has-text('Remove')",
+      "[role='menuitem']:has-text('Delete')",
+      "[role='menuitem']:has-text('Entfernen')",
+      "[role='menuitem']:has-text('Löschen')",
+    ];
+
+    for (const selector of removeSelectors) {
+      const target = page.locator(selector).first();
+      if (await this.clickLocatorIfVisible(target, 1800)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private async clickConfirmRemovalIfPresent(): Promise<void> {
+    if (!this.page) {
+      return;
+    }
+
+    const page = this.page;
+    const confirmPatterns = [
+      /remove/i,
+      /delete/i,
+      /confirm/i,
+      /yes/i,
+      /entfernen/i,
+      /löschen/i,
+      /bestätigen/i,
+      /ja/i,
+    ];
+
+    for (const pattern of confirmPatterns) {
+      const confirm = page.getByRole("button", { name: pattern }).first();
+      if (await this.clickLocatorIfVisible(confirm, 1200)) {
+        return;
+      }
+    }
+  }
+
+  private async triggerSourceUpload(bundlePath: string): Promise<boolean> {
+    if (!this.page) {
+      return false;
+    }
+
+    const page = this.page;
+
+    // First try direct file input (fast path if input already exists).
+    if (await this.setFilesOnVisibleInput(bundlePath)) {
+      return true;
+    }
+
+    const addSourceOpened = await this.openAddSourceEntryPoint();
+    if (!addSourceOpened) {
+      return false;
+    }
+
+    const fileChooserPromise = page
+      .waitForEvent("filechooser", { timeout: 5000 })
+      .catch(() => null);
+
+    const uploadOptionClicked = await this.openUploadFromComputerOption();
+    if (uploadOptionClicked) {
+      const chooser = await fileChooserPromise;
+      if (chooser) {
+        await chooser.setFiles(bundlePath);
+        log.success(`  ✅ File selected via file chooser`);
+        return true;
+      }
+    }
+
+    // Fallback after opening add-source menu/dialog.
+    if (await this.setFilesOnVisibleInput(bundlePath)) {
+      return true;
+    }
+
+    return false;
+  }
+
+  private async openAddSourceEntryPoint(): Promise<boolean> {
+    if (!this.page) {
+      return false;
+    }
+
+    const page = this.page;
+    const addSourceSelectors = [
+      "button:has-text('Add source')",
+      "button:has-text('Add Source')",
+      "button:has-text('Quelle hinzufügen')",
+      "button[aria-label*='add source' i]",
+      "[data-testid*='add-source' i]",
+      "[data-testid*='add_source' i]",
+    ];
+
+    for (const selector of addSourceSelectors) {
+      const target = page.locator(selector).first();
+      if (await this.clickLocatorIfVisible(target, 1800)) {
+        return true;
+      }
+    }
+
+    const addSourcePatterns = [
+      /add source/i,
+      /add/i,
+      /quelle hinzufügen/i,
+      /quelle/i,
+      /hinzufügen/i,
+    ];
+
+    for (const pattern of addSourcePatterns) {
+      const button = page.getByRole("button", { name: pattern }).first();
+      if (await this.clickLocatorIfVisible(button, 1800)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private async openUploadFromComputerOption(): Promise<boolean> {
+    if (!this.page) {
+      return false;
+    }
+
+    const page = this.page;
+    const uploadPatterns = [
+      /upload/i,
+      /from computer/i,
+      /computer/i,
+      /local file/i,
+      /datei/i,
+      /hochladen/i,
+    ];
+
+    for (const pattern of uploadPatterns) {
+      const menuItem = page.getByRole("menuitem", { name: pattern }).first();
+      if (await this.clickLocatorIfVisible(menuItem, 1800)) {
+        return true;
+      }
+    }
+
+    for (const pattern of uploadPatterns) {
+      const button = page.getByRole("button", { name: pattern }).first();
+      if (await this.clickLocatorIfVisible(button, 1800)) {
+        return true;
+      }
+    }
+
+    const uploadSelectors = [
+      "button:has-text('Upload')",
+      "button:has-text('From computer')",
+      "button:has-text('Datei hochladen')",
+      "button:has-text('Computer')",
+      "[role='menuitem']:has-text('Upload')",
+      "[role='menuitem']:has-text('From computer')",
+      "[role='menuitem']:has-text('Datei')",
+    ];
+
+    for (const selector of uploadSelectors) {
+      const target = page.locator(selector).first();
+      if (await this.clickLocatorIfVisible(target, 1800)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private async setFilesOnVisibleInput(bundlePath: string): Promise<boolean> {
+    if (!this.page) {
+      return false;
+    }
+
+    const page = this.page;
+    const inputSelectors = [
+      "input[type='file']",
+      "input[accept*='pdf' i]",
+      "input[accept*='text' i]",
+      "input[accept*='markdown' i]",
+    ];
+
+    for (const selector of inputSelectors) {
+      const input = page.locator(selector).first();
+      const inputExists = (await input.count().catch(() => 0)) > 0;
+      if (!inputExists) {
+        continue;
+      }
+      try {
+        await input.setInputFiles(bundlePath, { timeout: 4000 });
+        log.success(`  ✅ File selected via input ${selector}`);
+        return true;
+      } catch {
+        continue;
+      }
+    }
+
+    return false;
+  }
+
+  private async waitForSourceByName(sourceName: string, timeoutMs: number): Promise<boolean> {
+    if (!this.page) {
+      return false;
+    }
+
+    const page = this.page;
+    const sourceRegex = new RegExp(this.escapeRegExp(sourceName), "i");
+    const deadline = Date.now() + timeoutMs;
+
+    while (Date.now() < deadline) {
+      const labels = page.getByText(sourceRegex);
+      const labelCount = Math.min(await labels.count(), 10);
+      for (let index = 0; index < labelCount; index++) {
+        const label = labels.nth(index);
+        const visible = await label.isVisible().catch(() => false);
+        if (visible) {
+          return true;
+        }
+      }
+      await page.waitForTimeout(1000);
+    }
+
+    return false;
+  }
+
+  private async clickLocatorIfVisible(locator: Locator, timeoutMs: number): Promise<boolean> {
+    try {
+      const target = locator.first();
+      const visible = await target.isVisible().catch(() => false);
+      if (!visible) {
+        return false;
+      }
+      await target.click({ timeout: timeoutMs });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private escapeRegExp(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   }
 
   /**
